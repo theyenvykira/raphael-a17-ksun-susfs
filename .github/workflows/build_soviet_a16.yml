@@ -33,6 +33,30 @@ jobs:
             https://github.com/SOVIET-ANDROID/kernel_xiaomi_raphael.git \
             kernel
 
+      - name: Align upstream flags with LLVM 17
+        working-directory: kernel
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+
+          makefile = Path("Makefile")
+          content = makefile.read_text()
+          advisor = "-mllvm -regalloc-enable-advisor=release"
+          if content.count(advisor) != 2:
+              raise SystemExit("Expected two release regalloc advisor flags")
+          content = content.replace(
+              advisor, "-mllvm -regalloc-enable-advisor=default"
+          )
+
+          vla_error = "-Werror=vla"
+          if content.count(vla_error) != 1:
+              raise SystemExit("Expected one VLA warning-as-error flag")
+          content = content.replace(
+              vla_error, "-Werror=vla -Wno-error=vla-extension", 1
+          )
+          makefile.write_text(content)
+          PY
+
       - name: Download LLVM 17 toolchain
         run: |
           mkdir -p clang
