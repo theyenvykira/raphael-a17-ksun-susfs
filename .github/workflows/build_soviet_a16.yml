@@ -33,14 +33,18 @@ jobs:
             https://github.com/SOVIET-ANDROID/kernel_xiaomi_raphael.git \
             kernel
 
-      - name: Download ZyC Clang toolchain
+      - name: Download LLVM 17 toolchain
         run: |
           mkdir -p clang
-          CLANG_URL=$(curl -s https://api.github.com/repos/ZyCromerZ/Clang/releases/latest \
-            | python3 -c "import sys,json; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('.tar.gz')))")
-          echo "Downloading: $CLANG_URL"
-          curl -sL "$CLANG_URL" | tar -xz -C clang
+          LLVM_VERSION=17.0.6
+          LLVM_ARCHIVE="clang+llvm-${LLVM_VERSION}-x86_64-linux-gnu-ubuntu-22.04.tar.xz"
+          LLVM_URL="https://github.com/llvm/llvm-project/releases/download/llvmorg-${LLVM_VERSION}/${LLVM_ARCHIVE}"
+          echo "Downloading: $LLVM_URL"
+          curl -fL --retry 3 "$LLVM_URL" | tar -xJ --strip-components=1 -C clang
           ./clang/bin/clang --version
+          printf 'int main(void) { return 0; }\n' \
+            | ./clang/bin/clang -x c -fsyntax-only -funified-lto \
+                -ftrivial-auto-var-init=zero -
 
       - name: Update drivers/kernelsu to latest KernelSU-Next
         working-directory: kernel
