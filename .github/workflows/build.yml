@@ -62,7 +62,7 @@ jobs:
 
       - name: Add KernelSU manual hooks
         working-directory: kernel
-        run: patch --forward --batch -p1 < "$GITHUB_WORKSPACE/.github/patches/kernelsu-manual-hooks.patch"
+        run: python3 "$GITHUB_WORKSPACE/.github/scripts/apply-kernelsu-manual-hooks.py"
 
       - name: Optional SUSFS 4.14 patch
         if: ${{ inputs.enable_susfs }}
