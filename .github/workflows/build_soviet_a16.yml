@@ -48,6 +48,13 @@ jobs:
               advisor, "-mllvm -regalloc-enable-advisor=default"
           )
 
+          inliner = "-mllvm -enable-ml-inliner=release"
+          if content.count(inliner) != 1:
+              raise SystemExit("Expected one release ML inliner flag")
+          content = content.replace(
+              inliner, "-mllvm -enable-ml-inliner=default", 1
+          )
+
           vla_error = "-Werror=vla"
           if content.count(vla_error) != 1:
               raise SystemExit("Expected one VLA warning-as-error flag")
