@@ -87,6 +87,26 @@ jobs:
           ln -sfr KernelSU-Next/kernel drivers/kernelsu
           # Ensure Kbuild sees manual hooks (already present in SOVIET 16.0)
           grep -n "ksu_handle_" kernel/reboot.c fs/exec.c fs/open.c fs/read_write.c 2>/dev/null || true
+          python3 - <<'PY'
+          from pathlib import Path
+
+          path = Path("fs/devpts/inode.c")
+          content = path.read_text()
+          declaration = (
+              "#ifdef CONFIG_KSU\n"
+              "extern int ksu_handle_devpts(struct inode*);\n"
+              "#endif\n"
+          )
+          hook = (
+              "#ifdef CONFIG_KSU\n"
+              "\tksu_handle_devpts(dentry->d_inode);\n"
+              "#endif\n"
+          )
+          if content.count(declaration) != 1 or content.count(hook) != 1:
+              raise SystemExit("Expected the obsolete KernelSU devpts hook")
+          content = content.replace(declaration, "", 1).replace(hook, "", 1)
+          path.write_text(content)
+          PY
 
       - name: Build kernel (exact SOVIET build flags)
         working-directory: kernel
