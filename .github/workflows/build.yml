@@ -1,0 +1,175 @@
+name: Build VoltageOS 17 raphael KernelSU-Next
+
+on:
+  workflow_dispatch:
+    inputs:
+      ksu_branch:
+        description: "KernelSU-Next branch/tag to embed"
+        required: false
+        default: "legacy"
+      enable_susfs:
+        description: "Attempt applying simonpunk SUSFS (kernel-4.14 branch)"
+        type: boolean
+        required: false
+        default: false
+      defconfig:
+        description: "Defconfig file"
+        required: false
+        default: "raphael_defconfig"
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+
+    steps:
+      - name: Maximize disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/share/boost
+          df -h
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache cpio curl flex git \
+            libelf-dev libncurses5-dev libssl-dev libxml2-dev \
+            lz4 python3 python3-pip rsync tar unzip zip zstd
+
+      - name: Clone VoltageOS-Devices/kernel_xiaomi_raphael (branch 17)
+        run: |
+          git clone --depth=1 -b 17 \
+            https://github.com/VoltageOS-Devices/kernel_xiaomi_raphael.git \
+            kernel
+
+      - name: Download ZyC Clang toolchain
+        run: |
+          mkdir -p clang
+          CLANG_URL=$(curl -s https://api.github.com/repos/ZyCromerZ/Clang/releases/latest \
+            | python3 -c "import sys,json; r=json.load(sys.stdin); print(next(a['browser_download_url'] for a in r['assets'] if a['name'].endswith('.tar.gz')))")
+          echo "Downloading: $CLANG_URL"
+          curl -sL "$CLANG_URL" | tar -xz -C clang
+          ./clang/bin/clang --version
+
+      - name: Add KernelSU-Next
+        working-directory: kernel
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" \
+            | bash -s "${{ inputs.ksu_branch }}"
+
+      - name: Optional SUSFS 4.14 patch
+        if: ${{ inputs.enable_susfs }}
+        working-directory: kernel
+        run: |
+          git clone --depth=1 -b kernel-4.14 \
+            https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs4ksu || \
+            git clone --depth=1 -b kernel-4.14 \
+            https://github.com/simonpunk/susfs4ksu.git /tmp/susfs4ksu
+          cp -r /tmp/susfs4ksu/kernel_patches/fs/* fs/
+          cp -r /tmp/susfs4ksu/kernel_patches/include/linux/* include/linux/
+          patch -p1 --forward < /tmp/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.14.patch || true
+          echo "Check for any .rej files:"
+          find . -name "*.rej"
+
+      - name: Configure kernel
+        working-directory: kernel
+        run: |
+          export PATH="$PWD/../clang/bin:$PATH"
+          make O=out ARCH=arm64 CC=clang "${{ inputs.defconfig }}"
+          ./scripts/config --file out/.config \
+            -e KSU \
+            -d KPROBES \
+            -d KRETPROBES \
+            -d HAVE_KPROBES
+          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
+            ./scripts/config --file out/.config \
+              -e KSU_SUSFS \
+              -e KSU_SUSFS_SUS_PATH \
+              -e KSU_SUSFS_SUS_MOUNT \
+              -e KSU_SUSFS_TRY_UMOUNT \
+              -e KSU_SUSFS_SPOOF_UNAME \
+              -e KSU_SUSFS_ENABLE_LOG \
+              -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
+              -e KSU_SUSFS_OPEN_REDIRECT
+          fi
+          make O=out ARCH=arm64 CC=clang olddefconfig
+
+      - name: Build kernel
+        working-directory: kernel
+        run: |
+          export PATH="$PWD/../clang/bin:$PATH"
+          make -j"$(nproc --all)" O=out \
+            ARCH=arm64 \
+            SUBARCH=arm64 \
+            CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            Image.gz-dtb dtbo.img || \
+          make -j"$(nproc --all)" O=out \
+            ARCH=arm64 \
+            SUBARCH=arm64 \
+            CC=clang \
+            CLANG_TRIPLE=aarch64-linux-gnu- \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
+            LD=ld.lld \
+            AR=llvm-ar \
+            NM=llvm-nm \
+            OBJCOPY=llvm-objcopy \
+            OBJDUMP=llvm-objdump \
+            STRIP=llvm-strip \
+            Image.gz-dtb
+
+      - name: Package with AnyKernel3
+        run: |
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
+          rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk
+          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
+          [ -f kernel/out/arch/arm64/boot/dtbo.img ] && cp kernel/out/arch/arm64/boot/dtbo.img AnyKernel3/ || true
+
+          cat > AnyKernel3/anykernel.sh << 'EOF'
+          ### AnyKernel3 Ramdisk Mod Script
+          properties() { '
+          kernel.string=Alchemy 4.14.357 KSUN (VoltageOS 17 raphael)
+          do.devicecheck=1
+          do.modules=0
+          do.systemless=1
+          do.cleanup=1
+          do.cleanuponabort=0
+          device.name1=raphael
+          device.name2=raphaelin
+          supported.versions=17
+          supported.patchlevels=
+          '; }
+
+          block=/dev/block/bootdevice/by-name/boot;
+          is_slot_device=0;
+          ramdisk_compression=auto;
+
+          . tools/ak3-core.sh;
+
+          dump_boot;
+          write_boot;
+          EOF
+
+          STAMP=$(date +%Y%m%d-%H%M)
+          SUFFIX="KSUN"
+          [ "${{ inputs.enable_susfs }}" = "true" ] && SUFFIX="KSUN-SUSFS"
+          ZIP_NAME="Alchemy-Voltage17-raphael-${SUFFIX}-${STAMP}.zip"
+          cd AnyKernel3
+          zip -r9 "../${ZIP_NAME}" *
+          echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
+
+      - name: Upload flashable zip artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}
+          retention-days: 30
