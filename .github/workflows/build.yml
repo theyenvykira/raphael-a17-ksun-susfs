@@ -7,11 +7,6 @@ on:
         description: "KernelSU-Next branch/tag to embed"
         required: false
         default: "legacy"
-      enable_susfs:
-        description: "Attempt applying simonpunk SUSFS (kernel-4.14 branch)"
-        type: boolean
-        required: false
-        default: false
       defconfig:
         description: "Defconfig file"
         required: false
@@ -57,19 +52,33 @@ jobs:
           curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/next/kernel/setup.sh" \
             | bash -s "${{ inputs.ksu_branch }}"
 
-      - name: Optional SUSFS 4.14 patch
-        if: ${{ inputs.enable_susfs }}
+      - name: Integrate KernelSU-Next manual hooks (4.14)
         working-directory: kernel
         run: |
-          git clone --depth=1 -b kernel-4.14 \
-            https://gitlab.com/simonpunk/susfs4ksu.git /tmp/susfs4ksu || \
-            git clone --depth=1 -b kernel-4.14 \
-            https://github.com/simonpunk/susfs4ksu.git /tmp/susfs4ksu
-          cp -r /tmp/susfs4ksu/kernel_patches/fs/* fs/
-          cp -r /tmp/susfs4ksu/kernel_patches/include/linux/* include/linux/
-          patch -p1 --forward < /tmp/susfs4ksu/kernel_patches/50_add_susfs_in_kernel-4.14.patch || true
-          echo "Check for any .rej files:"
-          find . -name "*.rej"
+          python3 - << 'PY'
+          def patch_file(path, old, new):
+              with open(path, "r") as f:
+                  s = f.read()
+              assert old in s, f"Pattern not found in {path}: {old!r}"
+              s = s.replace(old, new, 1)
+              with open(path, "w") as f:
+                  f.write(s)
+              print(f"Patched {path}")
+
+          # 1. kernel/reboot.c: ksu_handle_sys_reboot
+          patch_file(
+              "kernel/reboot.c",
+              "SYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int, cmd,\n\t\tvoid __user *, arg)\n{\n\tstruct pid_namespace *pid_ns = task_active_pid_ns(current);\n\tchar buffer[256];\n\tint ret = 0;",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\nextern int ksu_handle_sys_reboot(int magic1, int magic2, unsigned int cmd, void __user **arg);\n#endif\nSYSCALL_DEFINE4(reboot, int, magic1, int, magic2, unsigned int cmd,\n\t\tvoid __user *, arg)\n{\n\tstruct pid_namespace *pid_ns = task_active_pid_ns(current);\n\tchar buffer[256];\n\tint ret = 0;\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_sys_reboot(magic1, magic2, cmd, &arg);\n#endif",
+          )
+
+          # 2. fs/exec.c: ksu_handle_execveat_ksud
+          patch_file(
+              "fs/exec.c",
+              "static int do_execveat_common(int fd, struct filename *filename,\n\t\t\t      struct user_arg_ptr argv,\n\t\t\t      struct user_arg_ptr envp,\n\t\t\t      int flags)\n{\n\treturn __do_execve_file(fd, filename, argv, envp, flags, NULL);\n}",
+              "#ifdef CONFIG_KSU_MANUAL_HOOK\nextern int ksu_handle_execveat_ksud(int *fd, struct filename **filename_ptr, struct user_arg_ptr *argv, struct user_arg_ptr *envp, int *flags);\n#endif\nstatic int do_execveat_common(int fd, struct filename *filename,\n\t\t\t      struct user_arg_ptr argv,\n\t\t\t      struct user_arg_ptr envp,\n\t\t\t      int flags)\n{\n#ifdef CONFIG_KSU_MANUAL_HOOK\n\tksu_handle_execveat_ksud(&fd, &filename, &argv, &envp, &flags);\n#endif\n\treturn __do_execve_file(fd, filename, argv, envp, flags, NULL);\n}",
+          )
+          PY
 
       - name: Configure kernel
         working-directory: kernel
@@ -78,23 +87,16 @@ jobs:
           make O=out ARCH=arm64 CC=clang "${{ inputs.defconfig }}"
           ./scripts/config --file out/.config \
             -e KSU \
+            -e KSU_MANUAL_HOOK \
+            -d KSU_KPROBES_HOOK \
+            -d KSU_SYSCALL_TABLE_HOOK \
             -d KPROBES \
             -d KRETPROBES \
-            -d HAVE_KPROBES
-          if [ "${{ inputs.enable_susfs }}" = "true" ]; then
-            ./scripts/config --file out/.config \
-              -e KSU_SUSFS \
-              -e KSU_SUSFS_SUS_PATH \
-              -e KSU_SUSFS_SUS_MOUNT \
-              -e KSU_SUSFS_TRY_UMOUNT \
-              -e KSU_SUSFS_SPOOF_UNAME \
-              -e KSU_SUSFS_ENABLE_LOG \
-              -e KSU_SUSFS_SPOOF_CMDLINE_OR_BOOTCONFIG \
-              -e KSU_SUSFS_OPEN_REDIRECT
-          fi
+            -d HAVE_KPROBES \
+            -d BUILD_ARM64_DT_OVERLAY
           make O=out ARCH=arm64 CC=clang olddefconfig
 
-      - name: Build kernel
+      - name: Build kernel (Image.gz)
         working-directory: kernel
         run: |
           export PATH="$PWD/../clang/bin:$PATH"
@@ -111,28 +113,13 @@ jobs:
             OBJCOPY=llvm-objcopy \
             OBJDUMP=llvm-objdump \
             STRIP=llvm-strip \
-            Image.gz-dtb dtbo.img || \
-          make -j"$(nproc --all)" O=out \
-            ARCH=arm64 \
-            SUBARCH=arm64 \
-            CC=clang \
-            CLANG_TRIPLE=aarch64-linux-gnu- \
-            CROSS_COMPILE=aarch64-linux-gnu- \
-            CROSS_COMPILE_ARM32=arm-linux-gnueabi- \
-            LD=ld.lld \
-            AR=llvm-ar \
-            NM=llvm-nm \
-            OBJCOPY=llvm-objcopy \
-            OBJDUMP=llvm-objdump \
-            STRIP=llvm-strip \
-            Image.gz-dtb
+            Image.gz
 
       - name: Package with AnyKernel3
         run: |
           git clone --depth=1 https://github.com/osm0sis/AnyKernel3.git AnyKernel3
           rm -rf AnyKernel3/.git AnyKernel3/README.md AnyKernel3/modules AnyKernel3/patch AnyKernel3/ramdisk
-          cp kernel/out/arch/arm64/boot/Image.gz-dtb AnyKernel3/
-          [ -f kernel/out/arch/arm64/boot/dtbo.img ] && cp kernel/out/arch/arm64/boot/dtbo.img AnyKernel3/ || true
+          cp kernel/out/arch/arm64/boot/Image.gz AnyKernel3/
 
           cat > AnyKernel3/anykernel.sh << 'EOF'
           ### AnyKernel3 Ramdisk Mod Script
@@ -160,9 +147,7 @@ jobs:
           EOF
 
           STAMP=$(date +%Y%m%d-%H%M)
-          SUFFIX="KSUN"
-          [ "${{ inputs.enable_susfs }}" = "true" ] && SUFFIX="KSUN-SUSFS"
-          ZIP_NAME="Alchemy-Voltage17-raphael-${SUFFIX}-${STAMP}.zip"
+          ZIP_NAME="Alchemy-Voltage17-raphael-KSUN-${STAMP}.zip"
           cd AnyKernel3
           zip -r9 "../${ZIP_NAME}" *
           echo "ZIP_NAME=${ZIP_NAME}" >> "$GITHUB_ENV"
